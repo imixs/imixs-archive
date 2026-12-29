@@ -146,9 +146,8 @@ import jakarta.inject.Inject;
  * workitem.replaceItemValue("$snapshot.overwriteFileContent", Arrays.asList("invoice.pdf", "report.docx"));
  * </pre>
  * 
- * This item is not a permanent setting. It is cleared as soon as it has been
- * evaluated against a previous snapshot, and must be set again for each save
- * operation that should overwrite content.
+ * This item is a permanent setting and can be controlled by the application
+ * workflow.
  * </ul>
  * <p>
  * Note: The property and the item have similar names, but different types. The
@@ -742,10 +741,6 @@ public class SnapshotService {
                 }
             }
         }
-
-        // Clear the list of files to be overwritten. It is only valid for one save
-        // operation, so that the next upload of the same file is protected again.
-        origin.replaceItemValue(ITEM_SNAPSHOT_OVERWRITEFILECONTENT, "");
 
     }
 

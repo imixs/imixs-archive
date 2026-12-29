@@ -92,7 +92,7 @@ The Imixs-Archive Service polls the snapshot EventLog entries on a scheduled bas
 
 ## Overwrite File Data
 
-The environment variable SNAPSHOT_OVERWRITEFILECONTENT can be used to protect existing file data to be overwritten. If the environment variable is set to 'false', than in case a file with the same name already exits, will be 'archived' with a time-stamp-sufix:
+The environment variable SNAPSHOT_OVERWRITEFILECONTENT can be used to protect existing file data to be overwritten. If the environment variable is set to 'false' (default), than in case a file with the same name already exits, will be 'archived' with a time-stamp-sufix:
 
      '<FILE_NAME>.pdf' => '<FILE_NAME>-1514410113556.pdf'
 
@@ -100,9 +100,13 @@ This protects already archived file data and allows the 'versioning' of file con
 
 If the environment variable SNAPSHOT_OVERWRITEFILECONTENT is not set then it default to 'false' which means existing file data is protected.
 
-### Temporary overwriting of File Data
+### Overwriting a single File Data
 
-During the processing life cycle this mechanism can be overwritten by providing the temporarily item '$snapshot.overwriteFileContent' with a list of filenames to be overwritten even if the environment variable is set to false. The item will automatically be cleared during the processing life cycle.
+The global mechanism can be overwritten by providing the item '$snapshot.overwriteFileContent' with a list of filenames to be overwritten even if the environment variable is set to false. This feature can be used to avoid the generation of file copies. A Plugin or Adapter class can set single file names to be overwriten:
+
+```java
+workitem.appendItemValueUnique("$snapshot.overwriteFileContent", "report.docx");
+```
 
 # Split & Join Integration
 
