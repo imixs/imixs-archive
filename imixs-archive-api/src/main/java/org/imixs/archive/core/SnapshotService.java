@@ -116,6 +116,45 @@ import jakarta.inject.Inject;
  * is set, than the snapshot service creates a EventLog entry each time a
  * snapshot was generated. The BackupService scans for these EventLog entries in
  * an asynchronous way and stores the snaphots into a backup space
+ * <p>
+ * <strong>Protecting existing file content</strong><br />
+ * If a file is uploaded with the same name as an already existing file, but
+ * with different content, the SnapshotService does not discard the old content
+ * by default. Instead, the old version is kept as an additional FileData
+ * object. Its name is extended with a UTC timestamp, placed in front of the
+ * file extension:
+ * 
+ * <pre>
+ * invoice.pdf  =>  invoice-[2024-03-15T09:30:00.000Z].pdf   (old content)
+ *                  invoice.pdf                              (new content)
+ * </pre>
+ * <p>
+ * Whether content has changed is detected by comparing the MD5 checksums.
+ * Saving identical content again does not create an additional version.
+ * <p>
+ * There are two ways to disable this protection, so that the old content is
+ * replaced without keeping a copy:
+ * <ul>
+ * <li><strong>Globally for all files:</strong> set the config property
+ * <code>snapshot.overwriteFileContent=true</code>. The default value is
+ * <code>false</code> (existing content is protected).
+ * <li><strong>For individual files of one workitem:</strong> add the file names
+ * to the item <code>$snapshot.overwriteFileContent</code> of the origin
+ * workitem before it is saved. The names must match exactly:
+ * 
+ * <pre>
+ * workitem.replaceItemValue("$snapshot.overwriteFileContent", Arrays.asList("invoice.pdf", "report.docx"));
+ * </pre>
+ * 
+ * This item is not a permanent setting. It is cleared as soon as it has been
+ * evaluated against a previous snapshot, and must be set again for each save
+ * operation that should overwrite content.
+ * </ul>
+ * <p>
+ * Note: The property and the item have similar names, but different types. The
+ * property <code>snapshot.overwriteFileContent</code> is a boolean, the item
+ * <code>$snapshot.overwriteFileContent</code> (with a leading '$') is a list of
+ * file names.
  * 
  * @version 2.0
  * @author rsoika
@@ -136,13 +175,20 @@ public class SnapshotService {
 
     public final static String ITEM_FILEDATA_FILE_NAMES = "$file.names"; // list of files
     public final static String ITEM_FILEDATA_FILE_COUNT = "$file.count"; // count of files
-    public final static String ITEM_SNAPSHOT_OVERWRITEFILECONTENT = "$snapshot.overwriteFileContent"; // force
-                                                                                                      // overwriting
-                                                                                                      // file content
+    /**
+     * Item of the origin workitem with a list of file names to be overwritten
+     * without keeping the old content. The item is cleared after it has been
+     * evaluated.
+     */
+    public final static String ITEM_SNAPSHOT_OVERWRITEFILECONTENT = "$snapshot.overwriteFileContent";
     public static final String ITEM_BACKUPRESTORE = "$backuprestore";
 
     public static final String PROPERTY_SNAPSHOT_WORKITEMLOB_SUPPORT = "snapshot.workitemlob_suport";
     public static final String PROPERTY_SNAPSHOT_HISTORY = "snapshot.history";
+    /**
+     * Boolean config property. 'true' disables the protection of existing file
+     * content for all files. The default value is 'false'.
+     */
     public static final String PROPERTY_SNAPSHOT_OVERWRITEFILECONTENT = "snapshot.overwriteFileContent";
 
     // rest service endpoint
@@ -278,10 +324,6 @@ public class SnapshotService {
         }
         snapshot.replaceItemValue(WorkflowKernel.TYPE, type);
 
-        // boolean overwriteFileContent = Boolean.parseBoolean(
-        // propertyService.getProperties().getProperty(PROPERTY_SNAPSHOT_OVERWRITEFILECONTENT,
-        // "false"));
-
         // 4. If an old snapshot already exists, File content is taken from the last
         // snapshot.
         // It is important here, that we fetch the last snapshot by the property
@@ -322,7 +364,8 @@ public class SnapshotService {
         }
 
         if (lastSnapshot != null) {
-            // copy content from the last found snapshot....
+            // take over missing file content from the last found snapshot and protect old
+            // content of files which have been replaced by a new version
             copyFilesFromItemCollection(lastSnapshot, snapshot, documentEvent.getDocument(), overwriteFileContent,
                     isBlobWorkitem);
         }
@@ -546,19 +589,44 @@ public class SnapshotService {
     }
 
     /**
-     * This helper method copies the $files content from a source workitem (last
-     * snapshot) into a target workitem (current snapshot) if no content for the
-     * same file exists in the target workitem.
+     * This helper method merges the file content of the last snapshot (source) into
+     * the current snapshot (target). For each file of the target there are two
+     * cases:
      * <p>
-     * If 'overwriteFileContent' is set to 'false' than in case a file with the same
-     * name already exits, will be 'archived' with a time-stamp-sufix:
+     * <strong>1. The file has no content</strong><br />
+     * The file was not uploaded again. The content is copied from the source, while
+     * the current file attributes are kept.
      * <p>
-     * e.g.: 'ejb_obj.gif' => 'ejb_obj-1514410113556.gif'
+     * <strong>2. The file has content</strong><br />
+     * The file is new or was uploaded again. If the source contains a file with the
+     * same name but a different MD5 checksum, the old version is protected: it is
+     * added under a new name with a timestamp suffix, e.g.
      * <p>
-     * This allows the 'versioning' of file content.
+     * 'invoice.pdf' => 'invoice-[2024-03-15T09:30:00.000Z].pdf'
+     * <p>
+     * The target receives the protected version including its content. The origin
+     * receives the same entry without content, because an origin workitem never
+     * stores file content.
+     * <p>
+     * The old version is <strong>not</strong> protected, and is simply replaced by
+     * the new content, if one of the following conditions is true:
+     * <ul>
+     * <li>the parameter 'overwriteFileContent' is 'true' (applies to all files)
+     * <li>the file name is listed in the item '$snapshot.overwriteFileContent' of
+     * the origin workitem (applies to the listed files only)
+     * </ul>
+     * The item '$snapshot.overwriteFileContent' is cleared at the end of this
+     * method and therefore is only valid for one call.
      * 
-     * @param source
-     * @param target
+     * @param source               - the last snapshot, providing the old file
+     *                             content
+     * @param target               - the current snapshot, will be updated
+     * @param origin               - the origin workitem, will be updated
+     * @param overwriteFileContent - true = never protect old content; false =
+     *                             protect old content, except for the files listed
+     *                             in the origin workitem
+     * @param blobWorkitem         - true if the source is a deprecated blobWorkitem
+     *                             (migration only)
      */
     private void copyFilesFromItemCollection(ItemCollection source, ItemCollection target, ItemCollection origin,
             boolean overwriteFileContent, boolean blobWorkitem) {
@@ -567,12 +635,15 @@ public class SnapshotService {
 
         List<FileData> files = target.getFileData();
 
+        // optional list of file names to be overwritten without protecting the old
+        // content
         List<String> overwriteFileList = origin.getItemValueList(ITEM_SNAPSHOT_OVERWRITEFILECONTENT, String.class);
 
         for (FileData fileData : files) {
             String fileName = fileData.getName();
-            // test if the content of the file is empty. In this case we copy
-            // the content from the last snapshot (source)
+            // Case 1: the file has no content, which means it was not uploaded again. In
+            // this
+            // case we copy the content from the last snapshot (source)
             byte[] content = fileData.getContent();
             if (content.length == 0 || (blobWorkitem && content.length <= 2)) { // <= 2 migration issue from
                                                                                 // blob-workitem (size can be 1 byte)
@@ -606,26 +677,33 @@ public class SnapshotService {
                     logger.warning("Missing file content!");
                 }
             } else {
-                // in case 'overwriteFileContent' is set to 'false' we protect existing content
-                // of
-                // files with the same name, but extend the name of the old file with a suffix
-                // This feature can be skiped if $snapshot.overwriteFileContent contans the
-                // filename
-
+                /*
+                 * Case 2: the file has content, which means it is new or was uploaded again.
+                 * 
+                 * We protect the old content of a file with the same name, unless overwriting
+                 * is allowed either globally (overwriteFileContent=true) or for this file name
+                 * (listed in $snapshot.overwriteFileContent). If overwriting is allowed there
+                 * is nothing to do, because the target already contains the new content.
+                 */
                 if (!overwriteFileContent && !(overwriteFileList.contains(fileName))) {
                     FileData oldFileData = source.getFileData(fileName);
+
+                    // if the last snapshot does not contain this file, it is a new file and there
+                    // is
+                    // nothing to protect
                     if (oldFileData != null) {
-                        // we need to suffix the last file with the same name here to protect the
-                        // content.
+                        // The last snapshot contains a file with the same name. The old version only
+                        // needs to be protected if the content has really changed.
                         ItemCollection dmsColOrigin = new ItemCollection(fileData.getAttributes());
                         ItemCollection dmsColOld = new ItemCollection(oldFileData.getAttributes());
-                        // compare MD5Checksum
+                        // compare MD5 checksums (computed by the method updateCustomAttributes)
                         if ((dmsColOrigin != null && dmsColOld != null)
                                 && (!dmsColOrigin.getItemValueString(ITEM_MD5_CHECKSUM)
                                         .equals(dmsColOld.getItemValueString(ITEM_MD5_CHECKSUM)))) {
 
-                            // compute timestamp from $modifeid or $created date if available....
-                            // Note: $modified will be set by method updateCustomAttributes()
+                            // The timestamp suffix is the date of the old version: $modified if
+                            // available, otherwise $created.
+                            // Note: both items are set by the method updateCustomAttributes()
                             Date fileDate = dmsColOld.getItemValueDate("$modified");
                             if (fileDate == null) {
                                 fileDate = dmsColOld.getItemValueDate("$created");
@@ -636,12 +714,11 @@ public class SnapshotService {
                                 fileDate = new Date();
                             }
                             TimeZone tz = TimeZone.getTimeZone("UTC");
-                            DateFormat df = new SimpleDateFormat("[yyyy-MM-dd'T'HH:mm:ss.SSS'Z']"); // Quoted "Z" to
-                                                                                                    // indicate UTC,
-                                                                                                    // no timezone
-                                                                                                    // offset
+                            // quoted "Z" to indicate UTC, no timezone offset
+                            DateFormat df = new SimpleDateFormat("[yyyy-MM-dd'T'HH:mm:ss.SSS'Z']");
                             df.setTimeZone(tz);
-                            // construct new unique filename....
+                            // construct the new file name, the timestamp is placed in front of the file
+                            // extension, e.g. 'invoice-[2024-03-15T09:30:00.000Z].pdf'
                             String sTimeStamp = df.format(fileDate);
                             String protectedFileName = null;
                             int iFileDot = fileName.lastIndexOf('.');
@@ -652,7 +729,8 @@ public class SnapshotService {
                                 protectedFileName = fileName + "-" + sTimeStamp;
                             }
 
-                            // add filename with empty data to origin
+                            // add the old version with its content to the snapshot (target), and with
+                            // empty content to the origin workitem
                             byte[] empty = {};
                             dmsColOld.replaceItemValue("txtname", protectedFileName);
                             target.addFileData(new FileData(protectedFileName, oldFileData.getContent(),
@@ -665,7 +743,8 @@ public class SnapshotService {
             }
         }
 
-        // clean "$snapshot.overwriteFileContent"
+        // Clear the list of files to be overwritten. It is only valid for one save
+        // operation, so that the next upload of the same file is protected again.
         origin.replaceItemValue(ITEM_SNAPSHOT_OVERWRITEFILECONTENT, "");
 
     }
